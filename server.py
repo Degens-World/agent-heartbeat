@@ -174,9 +174,9 @@ def _heartbeat_loop(heartbeat_id: str, stop_event: threading.Event):
         hb = _heartbeats.get(heartbeat_id, {})
     interval = int(hb.get("interval_secs", 60))
 
-    # Optional: fire immediately on first start
+    # Optional: fire immediately on first start (non-blocking so the interval loop starts right away)
     if hb.get("fire_on_start", False):
-        _fire_pulse(heartbeat_id)
+        threading.Thread(target=_fire_pulse, args=(heartbeat_id,), daemon=True).start()
 
     while not stop_event.wait(timeout=interval):
         with _lock:
