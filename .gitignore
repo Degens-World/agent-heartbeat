@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+heartbeat_state.json
+heartbeat_log.jsonl
+.env
