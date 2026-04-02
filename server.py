@@ -116,6 +116,7 @@ def _gather_context(context_cmd: str) -> str:
             capture_output=True,
             text=True,
             timeout=30,
+            stdin=subprocess.DEVNULL,
         )
         return result.stdout.strip()
     except Exception as e:
@@ -143,10 +144,11 @@ def _fire_pulse(heartbeat_id: str):
     claude_bin = hb.get("claude_bin", "claude")
     try:
         proc = subprocess.run(
-            [claude_bin, "-p", full_prompt],
+            [claude_bin, "--dangerously-skip-permissions", "-p", full_prompt],
             capture_output=True,
             text=True,
             timeout=int(hb.get("claude_timeout_secs", 120)),
+            stdin=subprocess.DEVNULL,
         )
         result = (proc.stdout or "").strip() or proc.stderr.strip() or "(no output)"
     except FileNotFoundError:
