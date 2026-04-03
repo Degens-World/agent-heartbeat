@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 
 from mcp.server.fastmcp import FastMCP
@@ -123,8 +124,44 @@ def _gather_context(context_cmd: str) -> str:
         return f"[context error: {e}]"
 
 
+def _call_ollama(model: str, prompt: str, ollama_url: str, timeout: int) -> str:
+    """Call local Ollama API and return the response text."""
+    payload = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
+    req = urllib.request.Request(
+        f"{ollama_url.rstrip('/')}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+            return data.get("response", "").strip()
+    except Exception as e:
+        return f"[ollama error: {e}]"
+
+
+def _call_claude(claude_bin: str, prompt: str, timeout: int) -> str:
+    """Spawn Claude Code in non-interactive mode and return output."""
+    try:
+        proc = subprocess.run(
+            [claude_bin, "--dangerously-skip-permissions", "-p", prompt],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        return (proc.stdout or "").strip() or proc.stderr.strip() or "(no output)"
+    except FileNotFoundError:
+        return "[claude not found — ensure `claude` is on PATH or set claude_bin]"
+    except subprocess.TimeoutExpired:
+        return "[claude timed out]"
+    except Exception as e:
+        return f"[error: {e}]"
+
+
 def _fire_pulse(heartbeat_id: str):
-    """Run one heartbeat pulse — gather context, build prompt, call Claude."""
+    """Run one heartbeat pulse — gather context, build prompt, call Ollama and/or Claude."""
     with _lock:
         if heartbeat_id not in _heartbeats:
             return
@@ -140,23 +177,42 @@ def _fire_pulse(heartbeat_id: str):
     parts.append(base_prompt)
     full_prompt = "\n\n".join(parts)
 
-    # Spawn Claude Code in non-interactive mode
-    claude_bin = hb.get("claude_bin", "claude")
-    try:
-        proc = subprocess.run(
-            [claude_bin, "--dangerously-skip-permissions", "-p", full_prompt],
-            capture_output=True,
-            text=True,
-            timeout=int(hb.get("claude_timeout_secs", 120)),
-            stdin=subprocess.DEVNULL,
+    ollama_model = hb.get("ollama_model", "")
+    claude_bin   = hb.get("claude_bin", "claude")
+
+    if ollama_model:
+        # ── Ollama-first mode ────────────────────────────────────────────────
+        # Ask Ollama whether action is needed. It should reply:
+        #   "IDLE" if nothing to do, or
+        #   "ACTION: <specific task for Claude>" if something should be done.
+        ollama_url     = hb.get("ollama_url", "http://localhost:11434")
+        ollama_timeout = int(hb.get("ollama_timeout_secs", 60))
+        decision_prompt = (
+            full_prompt + "\n\n"
+            "Based on the above context and task, decide:\n"
+            "- If there is nothing useful to do right now, reply with exactly: IDLE\n"
+            "- If action is needed, reply with: ACTION: <concise description of what to do>\n"
+            "Reply with IDLE or ACTION only. No other text."
         )
-        result = (proc.stdout or "").strip() or proc.stderr.strip() or "(no output)"
-    except FileNotFoundError:
-        result = "[claude not found — ensure `claude` is on PATH or set claude_bin]"
-    except subprocess.TimeoutExpired:
-        result = "[claude timed out]"
-    except Exception as e:
-        result = f"[error: {e}]"
+        ollama_reply = _call_ollama(ollama_model, decision_prompt, ollama_url, ollama_timeout)
+
+        if ollama_reply.upper().startswith("ACTION:"):
+            # Ollama flagged work to do — pass the specific task to Claude
+            task = ollama_reply[len("ACTION:"):].strip()
+            claude_prompt = (
+                f"[Heartbeat pulse — {now_str}]\n\n"
+                f"Ollama ({ollama_model}) determined the following action is needed:\n{task}\n\n"
+                f"Original context:\n{context}\n\n"
+                f"Please carry out the task now."
+            )
+            claude_result = _call_claude(claude_bin, claude_prompt, int(hb.get("claude_timeout_secs", 120)))
+            result = f"[ollama→claude] {ollama_reply}\n\nClaude: {claude_result}"
+        else:
+            # Ollama said IDLE (or errored) — no Claude call, zero tokens burned
+            result = f"[ollama:{ollama_model}] {ollama_reply or 'IDLE'}"
+    else:
+        # ── Claude-only mode (original behaviour) ────────────────────────────
+        result = _call_claude(claude_bin, full_prompt, int(hb.get("claude_timeout_secs", 120)))
 
     _log(heartbeat_id, context, full_prompt, result)
 
@@ -209,42 +265,49 @@ def heartbeat_register(
     fire_on_start: bool = False,
     claude_bin: str = "claude",
     claude_timeout_secs: int = 120,
+    ollama_model: str = "",
+    ollama_url: str = "http://localhost:11434",
+    ollama_timeout_secs: int = 60,
 ) -> dict:
     """
     Register a new heartbeat. Returns a heartbeat_id.
 
     Parameters
     ----------
-    name                : Human-readable label (e.g. "ergo-price-watch")
-    interval_secs       : How often to fire (default: 60)
-    prompt              : What to ask the agent each pulse.
-                          Good prompts: "Check ERG price and tweet if > $2",
-                          "Scan my inbox and flag urgent emails",
-                          "Is there anything on Degens.World I should act on?"
-    context_cmd         : Shell command whose stdout is injected before the prompt.
-                          E.g. "curl -s https://api.coingecko.com/api/v3/simple/price?ids=ergo&vs_currencies=usd"
-                          Leave blank for prompt-only pulses.
-    fire_on_start       : If true, fire one pulse immediately on registration.
-    claude_bin          : Path/name of the claude CLI binary (default: "claude")
-    claude_timeout_secs : Max seconds to wait for Claude to respond (default: 120)
+    name                 : Human-readable label (e.g. "ergo-price-watch")
+    interval_secs        : How often to fire (default: 60)
+    prompt               : What to ask the agent each pulse.
+    context_cmd          : Shell command whose stdout is injected before the prompt.
+    fire_on_start        : If true, fire one pulse immediately on registration.
+    claude_bin           : Path/name of the claude CLI binary (default: "claude")
+    claude_timeout_secs  : Max seconds to wait for Claude (default: 120)
+    ollama_model         : If set, Ollama runs first to decide if action is needed.
+                           Claude only fires when Ollama says action is required.
+                           E.g. "gemma3:12b", "llama3", "mistral"
+                           Leave blank to use Claude for every pulse (original behaviour).
+    ollama_url           : Ollama API base URL (default: "http://localhost:11434")
+    ollama_timeout_secs  : Max seconds to wait for Ollama (default: 60)
     """
     heartbeat_id = str(uuid.uuid4())[:8]
 
     with _lock:
         _heartbeats[heartbeat_id] = {
-            "id":                   heartbeat_id,
-            "name":                 name,
-            "interval_secs":        interval_secs,
-            "prompt":               prompt,
-            "context_cmd":          context_cmd,
-            "fire_on_start":        fire_on_start,
-            "claude_bin":           claude_bin,
-            "claude_timeout_secs":  claude_timeout_secs,
-            "status":               "running",
-            "registered_at":        int(time.time()),
-            "last_fired_at":        None,
-            "last_result":          None,
-            "pulse_count":          0,
+            "id":                    heartbeat_id,
+            "name":                  name,
+            "interval_secs":         interval_secs,
+            "prompt":                prompt,
+            "context_cmd":           context_cmd,
+            "fire_on_start":         fire_on_start,
+            "claude_bin":            claude_bin,
+            "claude_timeout_secs":   claude_timeout_secs,
+            "ollama_model":          ollama_model,
+            "ollama_url":            ollama_url,
+            "ollama_timeout_secs":   ollama_timeout_secs,
+            "status":                "running",
+            "registered_at":         int(time.time()),
+            "last_fired_at":         None,
+            "last_result":           None,
+            "pulse_count":           0,
         }
         _save_state()
 
